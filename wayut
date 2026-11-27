@@ -1,0 +1,162 @@
+#!/bin/bash
+
+
+MY_NAME=$(basename -- "${BASH_SOURCE[0]}")
+
+
+error() {
+    echo "Error: $1"
+}
+
+warn() {
+    echo "Warning: $1"
+}
+
+help() {
+    cat <<EOF
+$MY_NAME
+$(cat ./desc)
+
+Find out who, where and what.
+
+usage:
+    $MY_NAME [option]
+
+options:
+    -d DIR          Specify a directory path.
+    -u USER         Specify a user name.
+    -i UID          Specify a user ID.
+    -p PID          Specify a process ID.
+    
+EOF
+}
+
+if [ "$(id -u)" -ne 0 ]; then
+    error "Must run as root"
+    exit 1
+fi
+
+
+if [ "$#" -eq 0 ]; then
+    help
+    exit 1
+fi
+
+ps_line_has_tty() {
+    TTY_FIELD=$(echo "$1" | tr -s ' ' | cut -d ' ' -f 6)
+    
+    if [ -n "$TTY_FIELD" ] && [ "$TTY_FIELD" != "?" ] && [ "$TTY_FIELD" != "TTY" ]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+get_ps_line_pid() {
+    echo -n "$(echo "$1" | tr -s ' ' | cut -d ' ' -f 2)"
+}
+
+get_tty_PIDs() {
+    tr "\n" ' ' < <(
+        while IFS= read -r line; do
+            if ps_line_has_tty "$line"; then
+                pid=$(get_ps_line_pid "$line")
+                echo "$pid"
+            fi
+        done < <(ps -ef)
+    )
+}
+
+is_shell_pid() {
+    local comm
+    comm=$(ps -o comm= -p "$1" 2>/dev/null) || return 1
+
+    case ${comm#-} in
+        sh|bash|dash|zsh|ksh|mksh|fish|csh|tcsh|yash)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+pids=$(get_tty_PIDs)
+
+#case "$1" in
+#    -d)
+#        dir="$2"
+#        ;;
+#    -u)
+#        user_name="$2"
+#        ;;
+#    -i)
+#        uid="$2"
+#
+#        for pid in $pids; do
+#            is_shell_pid "$pid" || continue
+#
+#            process_uid=$(ps -o uid= -p "$pid" 2>/dev/null)
+#            if [[ -n $process_uid && $process_uid -eq $uid ]]; then
+#                readlink -e -- "/proc/$pid/cwd"
+#            fi
+#        done
+#        ;;
+#    -p)
+#        expected_pid="$2"
+#        ;;
+#    *)
+#        error "Unknown parameter $1"
+#        ;;
+#esac
+
+case "$1" in
+    -d)
+        [[ -n $2 ]] || { error "Missing directory"; exit 1; }
+        dir=$(realpath -e -- "$2") || { error "Directory not found: $2"; exit 1; }
+        mode=dir
+        ;;
+    -u)
+        [[ -n $2 ]] || { error "Missing user name"; exit 1; }
+        uid=$(id -u -- "$2") || { error "Unknown user: $2"; exit 1; }
+        mode=uid
+        ;;
+    -i)
+        [[ $2 =~ ^[0-9]+$ ]] || { error "UID must be numeric"; exit 1; }
+        uid=$2
+        mode=uid
+        ;;
+    -p)
+        [[ $2 =~ ^[0-9]+$ ]] || { error "PID must be numeric"; exit 1; }
+        expected_pid=$2
+        mode=pid
+        ;;
+    *)
+        error "Unknown parameter $1"
+        exit 1
+        ;;
+esac
+
+for pid in $pids; do
+    [[ $mode != pid || $pid == "$expected_pid" ]] || continue
+    is_shell_pid "$pid" || continue
+
+    process_uid=$(ps -o uid= -p "$pid" 2>/dev/null)
+    [[ $process_uid =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || continue
+    process_uid=${process_uid//[[:space:]]/}
+
+    [[ $mode != uid || $process_uid == "$uid" ]] || continue
+
+    cwd=$(readlink -e -- "/proc/$pid/cwd") || continue
+    [[ $mode != dir || $cwd == "$dir" ]] || continue
+
+    process_user=$(id -nu "$process_uid" 2>/dev/null) || process_user=$process_uid
+    printf 'PID %s (UID %s, NAME %s): %s\n' \
+        "$pid" "$process_uid" "$process_user" "$cwd"
+
+    while IFS= read -r child_pid; do
+        [[ -n $child_pid ]] || continue
+        child_cmd=$(ps -o args= -p "$child_pid" 2>/dev/null) || continue
+        printf '  Launched command (PID %s): %s\n' "$child_pid" "$child_cmd"
+    done < <(pgrep -P "$pid" 2>/dev/null)
+done
